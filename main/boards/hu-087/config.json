@@ -4,7 +4,10 @@
     "builds": [
         {
             "name": "hu-087",
-            "sdkconfig_append": []
+            "sdkconfig_append": [
+                "CONFIG_APP_PROJECT_VER_FROM_CONFIG=y",
+                "CONFIG_APP_PROJECT_VER=\"99.0.0\""
+            ]
         }
     ]
 }

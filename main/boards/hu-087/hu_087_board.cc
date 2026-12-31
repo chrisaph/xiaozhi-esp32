@@ -1,7 +1,10 @@
 #include <driver/i2c_master.h>
+#include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
+
+#include <cmath>
 
 #include "application.h"
 #include "assets/lang_config.h"
@@ -9,11 +12,8 @@
 #include "button.h"
 #include "codecs/no_audio_codec.h"
 #include "config.h"
-#include "display/oled_display.h"
-#include "lamp_controller.h"
-#include "led/single_led.h"
+#include "hu087_display.h"
 #include "mcp_server.h"
-#include "system_reset.h"
 
 #define TAG "Hu087Board"
 
@@ -21,7 +21,48 @@
 // The factory firmware samples it at 24 kHz and only powers the amplifier
 // while sound is playing.
 class Hu087AudioCodec : public NoAudioCodecSimplexPdm {
+private:
+    Hu087Display* display_ = nullptr;
+    float mic_peak_ = 0;
+
+    // Loudness without any DC offset, 0..1 of full scale.
+    static float Loudness(const int16_t* data, int samples) {
+        if (samples <= 0) return 0;
+        float sum = 0, squares = 0;
+        for (int i = 0; i < samples; i++) {
+            float v = data[i] / 32768.0f;
+            sum += v;
+            squares += v * v;
+        }
+        float mean = sum / samples;
+        float variance = squares / samples - mean * mean;
+        return variance > 0 ? std::sqrt(variance) : 0;
+    }
+
+protected:
+    int Write(const int16_t* data, int samples) override {
+        if (display_ != nullptr) {
+            float level = Loudness(data, samples) / 0.18f;
+            display_->ReportSpeakerLevel(level > 1 ? 1 : level);
+        }
+        return NoAudioCodecSimplexPdm::Write(data, samples);
+    }
+
 public:
+    void SetDisplay(Hu087Display* display) { display_ = display; }
+
+    int Read(int16_t* dest, int samples) override {
+        int count = NoAudioCodecSimplexPdm::Read(dest, samples);
+        if (display_ != nullptr && count > 0) {
+            // Scale against the loudest recent sound, so quiet voices still move the bars.
+            float loudness = Loudness(dest, count);
+            mic_peak_ = loudness > mic_peak_ ? loudness : mic_peak_ * 0.995f;
+            float range = mic_peak_ > 0.02f ? mic_peak_ : 0.02f;
+            display_->ReportMicLevel(loudness / range);
+        }
+        return count;
+    }
+
     Hu087AudioCodec()
         : NoAudioCodecSimplexPdm(24000, AUDIO_OUTPUT_SAMPLE_RATE, AUDIO_I2S_SPK_GPIO_BCLK,
                                  AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
@@ -45,6 +86,7 @@ class Hu087Board : public WifiBoard {
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     Display* display_ = nullptr;
+    Hu087Display* watch_ = nullptr;  // same object as display_, null if the screen failed
     Button touch_button_;
 
     void InitializeDisplayI2c() {
@@ -111,8 +153,9 @@ class Hu087Board : public WifiBoard {
         ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                   DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
+        watch_ = new Hu087Display(panel_);
+        display_ = watch_;
     }
 
     void initializeAmpCtrl() {
@@ -134,7 +177,17 @@ class Hu087Board : public WifiBoard {
                 EnterWifiConfigMode();
                 return;
             }
+            if (watch_ != nullptr && app.GetDeviceState() == kDeviceStateSpeaking) {
+                watch_->React(FACE_EMO_SURPRISED, 600);  // interrupted mid-sentence
+            }
             app.ToggleChatState();
+        });
+
+        // Press twice to go to the next clock theme.
+        touch_button_.OnDoubleClick([this]() {
+            if (watch_ != nullptr) {
+                watch_->ChangeTheme((watch_->theme() + 1) % hu087::kThemeCount);
+            }
         });
 
         touch_button_.OnLongPress([this]() {
@@ -149,16 +202,69 @@ class Hu087Board : public WifiBoard {
         });
     }
 
+    // Voice commands: the assistant calls these when asked about themes.
+    void InitializeThemeTools() {
+        if (watch_ == nullptr) return;
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool(
+            "self.watch_face.list",
+            "List the clock themes (watch faces) of this watch and which one is showing. "
+            "Use when the user asks to list or name their themes.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                std::string text = "Current theme: ";
+                text += hu087::ThemeName(watch_->theme());
+                text += ". All themes: ";
+                for (int i = 0; i < hu087::kThemeCount; i++) {
+                    if (i > 0) text += ", ";
+                    text += std::to_string(i + 1) + " " + hu087::ThemeName(i);
+                }
+                text += ". The default is Main with stars.";
+                return text;
+            });
+
+        mcp.AddTool("self.watch_face.set",
+                    "Change the clock theme (watch face). 'name' is a theme name or its number "
+                    "from self.watch_face.list.",
+                    PropertyList({Property("name", kPropertyTypeString)}),
+                    [this](const PropertyList& properties) -> ToolResult {
+                        int theme = hu087::FindTheme(properties["name"].value<std::string>());
+                        if (theme < 0) {
+                            return std::unexpected(
+                                std::string("Unknown theme. Call self.watch_face.list."));
+                        }
+                        watch_->ChangeTheme(theme);
+                        return std::string("Theme is now ") + hu087::ThemeName(theme);
+                    });
+
+        mcp.AddTool("self.watch_face.next", "Switch to the next clock theme (watch face).",
+                    PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                        int theme = (watch_->theme() + 1) % hu087::kThemeCount;
+                        watch_->ChangeTheme(theme);
+                        return std::string("Theme is now ") + hu087::ThemeName(theme);
+                    });
+
+        mcp.AddTool("self.watch_face.reset",
+                    "Reset the clock theme (watch face) to the default, Main with stars.",
+                    PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                        watch_->ChangeTheme(0);
+                        return std::string("Theme reset to Main with stars");
+                    });
+    }
+
  public:
-    Hu087Board() : touch_button_(TOUCH_BUTTON_GPIO) {
+    // 350 ms between presses makes a double press easy to hit.
+    Hu087Board() : touch_button_(TOUCH_BUTTON_GPIO, false, 0, 350) {
         InitializeDisplayI2c();
         InitializeSsd1306Display();
         InitializeButtons();
         initializeAmpCtrl();
+        InitializeThemeTools();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
         static Hu087AudioCodec audio_codec;
+        audio_codec.SetDisplay(watch_);
         return &audio_codec;
     }
 
