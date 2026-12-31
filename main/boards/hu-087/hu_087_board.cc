@@ -17,6 +17,28 @@
 
 #define TAG "Hu087Board"
 
+// The HU-087 microphone is PDM (CLK = GPIO5, DATA = GPIO6), not standard I2S.
+// The factory firmware samples it at 24 kHz and only powers the amplifier
+// while sound is playing.
+class Hu087AudioCodec : public NoAudioCodecSimplexPdm {
+public:
+    Hu087AudioCodec()
+        : NoAudioCodecSimplexPdm(24000, AUDIO_OUTPUT_SAMPLE_RATE, AUDIO_I2S_SPK_GPIO_BCLK,
+                                 AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
+                                 I2S_STD_SLOT_RIGHT, AUDIO_I2S_MIC_GPIO_SCK,
+                                 AUDIO_I2S_MIC_GPIO_DIN) {}
+
+    virtual void EnableOutput(bool enable) override {
+        if (!enable) {
+            gpio_set_level(AUDIO_I2S_SPK_GPIO_CTLR, 0);
+        }
+        NoAudioCodecSimplexPdm::EnableOutput(enable);
+        if (enable) {
+            gpio_set_level(AUDIO_I2S_SPK_GPIO_CTLR, 1);
+        }
+    }
+};
+
 class Hu087Board : public WifiBoard {
     private:
     i2c_master_bus_handle_t display_i2c_bus_;
@@ -95,14 +117,14 @@ class Hu087Board : public WifiBoard {
 
     void initializeAmpCtrl() {
         gpio_config_t io_conf = {
-            .pin_bit_mask = (1ULL << AUDIO_I2S_SPK_GPIO_CTLR),  // Select GPIO 2
+            .pin_bit_mask = (1ULL << AUDIO_I2S_SPK_GPIO_CTLR),  // Amplifier enable
             .mode = GPIO_MODE_OUTPUT,                           // Set as output
-            .pull_up_en = GPIO_PULLUP_ENABLE,                   // Disable pull-up
+            .pull_up_en = GPIO_PULLUP_DISABLE,                  // Disable pull-up
             .pull_down_en = GPIO_PULLDOWN_DISABLE,              // Disable pull-down
             .intr_type = GPIO_INTR_DISABLE  // Disable interrupts
         };
         gpio_config(&io_conf);
-        gpio_set_level(AUDIO_I2S_SPK_GPIO_CTLR, 1);
+        gpio_set_level(AUDIO_I2S_SPK_GPIO_CTLR, 0);  // Off until audio plays
     };
 
     void InitializeButtons() {
@@ -132,16 +154,11 @@ class Hu087Board : public WifiBoard {
         InitializeDisplayI2c();
         InitializeSsd1306Display();
         InitializeButtons();
-        initializeAmpCtrl();  // Could control the amp ctrl pin throught voice
-                              // detection i guess
+        initializeAmpCtrl();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
-        static NoAudioCodecSimplex audio_codec(
-            AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK,
-            AUDIO_I2S_SPK_GPIO_DOUT, I2S_STD_SLOT_RIGHT, AUDIO_I2S_MIC_GPIO_SCK,
-            AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN, I2S_STD_SLOT_RIGHT);
+        static Hu087AudioCodec audio_codec;
         return &audio_codec;
     }
 
