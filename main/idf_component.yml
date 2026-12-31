@@ -1,5 +1,12 @@
 ## IDF Component Manager Manifest File
 dependencies:
+  # Animated robot face for the HU-087 watch.
+  robot_face:
+    git: https://gitlab.com/daveroboclub/robot-face.git
+    path: components/robot_face
+    version: v0.4.0
+    rules:
+    - if: target in [esp32s3]
   espressif/ip101:
     version: ^1.1.0
     rules:
